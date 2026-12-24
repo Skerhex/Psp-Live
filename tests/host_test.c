@@ -1,0 +1,793 @@
+#include "engine.h"
+#include "chop.h"
+#include "wav.h"
+#include "synthkit.h"
+#include "project.h"
+#include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int fails = 0;
+#define CHECK(c)                                                                                                                           \
+    do {                                                                                                                                   \
+        if (!(c)) {                                                                                                                        \
+            printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);                                                                            \
+            fails++;                                                                                                                       \
+        }                                                                                                                                  \
+    } while (0)
+
+typedef struct {
+    int count[DSFL_CHANNELS];
+    int log[4096][3];
+    int n;
+    int tick;
+    int notes, slides;
+} Rec;
+static void r_hit(void *u, int ch, int vel, int semis)
+{
+    Rec *r = u;
+    (void)vel;
+    (void)semis;
+    r->count[ch]++;
+    if (r->n < 4096) {
+        r->log[r->n][0] = ch;
+        r->log[r->n][1] = r->tick;
+        r->log[r->n][2] = 0;
+        r->n++;
+    }
+}
+static void r_note(void *u, int ch, int vel, int semis, uint32_t off)
+{
+    Rec *r = u;
+    (void)vel;
+    (void)off;
+    r->notes++;
+    if (r->n < 4096) {
+        r->log[r->n][0] = ch;
+        r->log[r->n][1] = r->tick;
+        r->log[r->n][2] = semis;
+        r->n++;
+    }
+}
+static void r_slide(void *u, int ch, int semis, uint32_t ticks, uint32_t off)
+{
+    Rec *r = u;
+    (void)ch;
+    (void)semis;
+    (void)ticks;
+    (void)off;
+    r->slides++;
+}
+
+static Project P;
+
+static void run_ticks(Transport *t, Rec *r, int n)
+{
+    SeqOut o = { r_hit, r_note, r_slide, r };
+    for (int i = 0; i < n; i++) {
+        r->tick = i;
+        transport_tick(t, &P, &o);
+    }
+}
+
+static void test_sequencer(void)
+{
+    Transport t;
+    static Rec r;
+    engine_default_project(&P);
+    CHECK(P.noteCount == 0 && P.numChannels == 5 && P.ch[0].kit == KIT_KICK);
+    CHECK(engine_song_bars(&P) == 8);
+
+    P.curPat = 1;
+    Pattern *pt = &P.pat[1];
+    pt->steps[0][0].on = 1;
+    pt->steps[3][1].on = 2;
+    pt->steps[3][2].on = 3;
+    pt->steps[3][3].on = 4;
+    memset(&r, 0, sizeof(r));
+    transport_start(&t);
+    run_ticks(&t, &r, 16 * DSFL_TICKS_PER_STEP);
+    CHECK(r.count[0] == 1);
+    CHECK(r.count[3] == 2 + 3 + 4);
+    CHECK(t.tick == 0);
+    int prev = -1, ok = 1;
+    for (int i = 0; i < r.n; i++)
+        if (r.log[i][0] == 3 && r.log[i][1] >= 48 && r.log[i][1] < 72) {
+            if (prev >= 0 && r.log[i][1] - prev != 8) ok = 0;
+            prev = r.log[i][1];
+        }
+    CHECK(ok);
+
+    memset(&r, 0, sizeof(r));
+    P.ch[0].mute = 1;
+    transport_start(&t);
+    run_ticks(&t, &r, 384);
+    CHECK(r.count[0] == 0 && r.count[3] == 9);
+    P.ch[0].mute = 0;
+    P.ch[0].solo = 1;
+    memset(&r, 0, sizeof(r));
+    transport_start(&t);
+    run_ticks(&t, &r, 384);
+    CHECK(r.count[0] == 1 && r.count[3] == 0);
+    P.ch[0].solo = 0;
+
+    Note n = { 96, 48, 64, 100, 0, 1, 0, { 0, 0, 0 } };
+    CHECK(engine_note_add(&P, &n) >= 0);
+    Note sl = { 120, 24, 67, 100, 0, 1, NOTE_SLIDE, { 0, 0, 0 } };
+    engine_note_add(&P, &sl);
+    memset(&r, 0, sizeof(r));
+    transport_start(&t);
+    run_ticks(&t, &r, 384);
+    CHECK(r.count[0] == 0 && r.notes == 1 && r.slides == 1);
+    int found = 0;
+    for (int i = 0; i < r.n; i++)
+        if (r.log[i][1] == 96 && r.log[i][2] == 4) found = 1;
+    CHECK(found);
+    CHECK(engine_note_at(&P, 1, 0, 100, 64) >= 0 && engine_note_at(&P, 1, 0, 150, 64) < 0);
+    engine_clear_channel(&P, 1, 0);
+    CHECK(P.notesIn[1][0] == 0);
+
+    memset(&r, 0, sizeof(r));
+    transport_stop(&t);
+    run_ticks(&t, &r, 100);
+    CHECK(r.n == 0 && r.notes == 0);
+
+    engine_default_project(&P);
+    memset(P.clips, 0, sizeof(P.clips));
+    P.pat[2].steps[1][0].on = 1;
+    CHECK(engine_clip_add(&P, 1, 2, 2) >= 0);
+    CHECK(engine_clip_add(&P, 1, 2, 2) < 0);
+    CHECK(engine_clip_at(&P, 1, 2) >= 0 && engine_clip_at(&P, 1, 3) < 0);
+    P.songMode = 1;
+    memset(&r, 0, sizeof(r));
+    transport_start(&t);
+    run_ticks(&t, &r, 3 * 384);
+    CHECK(r.count[1] == 1 && r.log[0][1] == 2 * 384);
+    CHECK(engine_song_bars(&P) == 3);
+
+    engine_default_project(&P);
+    Note cn = { 0, 24, 62, 100, 0, 1, 0, { 0, 0, 0 } };
+    engine_note_add(&P, &cn);
+    P.pat[1].steps[0][0].on = 1;
+    CHECK(!engine_pattern_empty(&P, 1));
+    engine_pattern_clear(&P, 1);
+    CHECK(engine_pattern_empty(&P, 1) && !engine_pattern_empty(&P, 0));
+}
+
+static void test_timing(void)
+{
+    CHECK(engine_pitch_ratio_q16(0) == 65536);
+    CHECK(engine_pitch_ratio_q16(-12) == 32768);
+    CHECK(engine_pitch_ratio_q16(-24) == 16384);
+}
+
+static void put16(FILE *f, int v)
+{
+    fputc(v & 255, f);
+    fputc((v >> 8) & 255, f);
+}
+static void put32(FILE *f, unsigned v)
+{
+    put16(f, v & 0xFFFF);
+    put16(f, v >> 16);
+}
+
+static void write_wav(const char *path, int fmt, int ch, int rate, int bits, int frames, int extensible, int junkChunk)
+{
+    FILE *f = fopen(path, "wb");
+    int ba = ch * bits / 8, data = frames * ba;
+    int fmtSize = extensible ? 40 : 16;
+    fwrite("RIFF", 1, 4, f);
+    put32(f, 4 + 8 + fmtSize + (junkChunk ? 8 + 5 + 1 : 0) + 8 + data);
+    fwrite("WAVE", 1, 4, f);
+    if (junkChunk) {
+        fwrite("LIST", 1, 4, f);
+        put32(f, 5);
+        fwrite("abcde", 1, 5, f);
+        fputc(0, f);
+    }
+    fwrite("fmt ", 1, 4, f);
+    put32(f, fmtSize);
+    put16(f, extensible ? 0xFFFE : fmt);
+    put16(f, ch);
+    put32(f, rate);
+    put32(f, rate * ba);
+    put16(f, ba);
+    put16(f, bits);
+    if (extensible) {
+        put16(f, 22);
+        put16(f, bits);
+        put32(f, 0);
+        put16(f, fmt);
+        for (int i = 0; i < 14; i++) fputc(0, f);
+    }
+    fwrite("data", 1, 4, f);
+    put32(f, data);
+    for (int i = 0; i < frames; i++)
+        for (int c = 0; c < ch; c++) {
+            double v = (c == 0 ? 0.5 : -0.5) * ((i / 50) % 2 ? 1 : -1) * (c == 0 ? 1 : 0.0) + (c == 1 ? 0.25 : 0);
+            if (fmt == 3) {
+                float fv = (float)v;
+                fwrite(&fv, 4, 1, f);
+            } else if (bits == 8) fputc((int)(v * 127) + 128, f);
+            else if (bits == 16) put16(f, (int)(v * 32767));
+            else if (bits == 24) {
+                int x = (int)(v * 8388607);
+                fputc(x & 255, f);
+                fputc((x >> 8) & 255, f);
+                fputc((x >> 16) & 255, f);
+            } else put32(f, (unsigned)(int)(v * 2147483647.0));
+        }
+    fclose(f);
+}
+
+static void test_wav(void)
+{
+    WavSample s;
+    WavResult r;
+    struct {
+        int fmt, ch, rate, bits, ext, junk;
+    } cases[] = {
+        { 1, 1, 32000, 16, 0, 0 },
+        { 1, 2, 44100, 16, 0, 1 },
+        { 1, 2, 44100, 24, 1, 0 },
+        { 3, 2, 48000, 32, 0, 0 },
+        { 1, 1, 22050, 8, 0, 0 },
+        { 1, 2, 96000, 24, 0, 0 },
+        { 1, 1, 44100, 32, 0, 0 },
+        { 3, 1, 192000, 32, 1, 1 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        write_wav("/tmp/t.wav", cases[i].fmt, cases[i].ch, cases[i].rate, cases[i].bits, 1000, cases[i].ext, cases[i].junk);
+        r = wav_load("/tmp/t.wav", 1 << 20, &s);
+        CHECK(r == WAV_OK);
+        if (r == WAV_OK) {
+            int dec = 1;
+            while (cases[i].rate / dec > 48000) dec *= 2;
+            CHECK(s.rate == (uint32_t)(cases[i].rate / dec));
+            CHECK(s.frames == (uint32_t)(1000 / dec));
+            CHECK((s.bytes & 3) == 0);
+            int16_t v = s.data[0];
+            CHECK(v != 0);
+            free(s.data);
+        } else printf("   case %u -> %s\n", i, wav_error_str(r));
+    }
+    write_wav("/tmp/t.wav", 1, 1, 32000, 16, 100000, 0, 0);
+    uint32_t pb = 0;
+    CHECK(wav_probe("/tmp/t.wav", &pb, NULL) == WAV_OK && pb == 200000);
+    CHECK(wav_load("/tmp/t.wav", 100000, &s) == WAV_ERR_TOO_BIG);
+    write_wav("/tmp/t.wav", 2, 1, 32000, 16, 100, 0, 0);
+    CHECK(wav_load("/tmp/t.wav", 1 << 20, &s) == WAV_ERR_FORMAT);
+    FILE *f = fopen("/tmp/t.wav", "wb");
+    for (int i = 0; i < 500; i++) fputc(rand() & 255, f);
+    fclose(f);
+    CHECK(wav_load("/tmp/t.wav", 1 << 20, &s) == WAV_ERR_NOT_WAV);
+    write_wav("/tmp/t.wav", 1, 1, 32000, 16, 1000, 0, 0);
+    f = fopen("/tmp/t.wav", "r+b");
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fclose(f);
+    if (truncate("/tmp/t.wav", sz - 1000) == 0) {
+        CHECK(wav_load("/tmp/t.wav", 1 << 20, &s) == WAV_OK && s.frames == 500);
+        free(s.data);
+    }
+    CHECK(wav_load("/tmp/does_not_exist.wav", 1 << 20, &s) == WAV_ERR_OPEN);
+    for (int it = 0; it < 3000; it++) {
+        write_wav("/tmp/t.wav", 1, 2, 44100, 16, 200, it & 1, it & 2);
+        f = fopen("/tmp/t.wav", "r+b");
+        for (int k = 0; k < 4; k++) {
+            fseek(f, rand() % 80, SEEK_SET);
+            fputc(rand() & 255, f);
+        }
+        fclose(f);
+        if (wav_load("/tmp/t.wav", 1 << 20, &s) == WAV_OK) free(s.data);
+    }
+}
+
+static void write_out(const char *path, int16_t *d, uint32_t n)
+{
+    FILE *f = fopen(path, "wb");
+    fwrite("RIFF", 1, 4, f);
+    put32(f, 36 + n * 2);
+    fwrite("WAVEfmt ", 1, 8, f);
+    put32(f, 16);
+    put16(f, 1);
+    put16(f, 1);
+    put32(f, SYNTH_RATE);
+    put32(f, SYNTH_RATE * 2);
+    put16(f, 2);
+    put16(f, 16);
+    fwrite("data", 1, 4, f);
+    put32(f, n * 2);
+    fwrite(d, 2, n, f);
+    fclose(f);
+}
+
+static void test_synth(void)
+{
+    const char *names[KIT_COUNT] = { "808", "kick", "clap", "hihat", "snare", "perc" };
+    for (int k = 0; k < KIT_COUNT; k++) {
+        int16_t *d = NULL;
+        uint32_t bytes = 0;
+        uint32_t n = synth_make(k, &d, &bytes);
+        CHECK(n > 0 && d && (bytes & 3) == 0);
+        int peak = 0;
+        double rms = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            int a = abs(d[i]);
+            if (a > peak) peak = a;
+            rms += (double)d[i] * d[i];
+        }
+        rms = rms / n;
+        int tail = 0;
+        for (uint32_t i = n - n / 20; i < n; i++)
+            if (abs(d[i]) > tail) tail = abs(d[i]);
+        printf("  %-6s %5u frames  peak %5d  tail %5d\n", names[k], n, peak, tail);
+        CHECK(peak > 8000);
+        CHECK(tail < peak / 4);
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/kit_%s.wav", names[k]);
+        write_out(path, d, n);
+        free(d);
+    }
+}
+
+static Project A, B;
+static void test_project(void)
+{
+    engine_default_project(&A);
+    A.bpm = 152;
+    A.ch[2].pitch = -5;
+    A.ch[4].solo = 1;
+    A.ch[1].mute = 1;
+    A.ch[6].pan = -40;
+    A.swing = 30;
+    A.songMode = 1;
+    A.curPat = 3;
+    A.numChannels = 11;
+    A.pat[5].lenSteps = 48;
+    memset(A.pat[5].name, 0, 12);
+    snprintf(A.pat[5].name, 12, "Hook");
+    A.pat[5].steps[9][40].on = 3;
+    A.pat[5].steps[9][40].vel = 77;
+    A.pat[5].steps[9][40].pitch = -7;
+    A.mix[3].vol = 55;
+    A.mix[3].mute = 1;
+    engine_clip_add(&A, 6, 30, 5);
+    strcpy(A.ch[6].samplePath, "sd:/dsfl/samples/loops/dark bells 140.wav");
+    Note nn = { 0, 48, 60, 100, 0, 0, 0, { 0, 0, 0 } };
+    engine_note_add(&A, &nn);
+    A.ch[7].type = CH_SYNTH;
+    A.ch[7].preset = 4;
+    A.ch[7].prm[SP_CUT] = 33;
+    A.ch[7].prm[SP_REL] = 99;
+    A.ch[8].type = CH_ROMPLER;
+    A.ch[8].preset = 6;
+    A.ch[6].srcBpm = 93;
+    A.mix[2].eq[0] = -7;
+    A.mix[2].eq[2] = 5;
+    A.mix[2].rev = 44;
+    A.revSize = 81;
+    A.revDamp = 12;
+    A.plMute = 0x22;
+    snprintf(A.name, sizeof(A.name), "Night Drive");
+    A.loopStart = 2;
+    A.loopEnd = 6;
+    A.playFrom = 3;
+    A.ch[9].type = CH_SLICER;
+    A.ch[9].nSlices = 3;
+    A.ch[9].slice[1] = 1234;
+    A.ch[9].slice[2] = 99999;
+    A.ch[10].type = CH_DRAW;
+    A.ch[10].preset = 5;
+    {
+        int ci = engine_clip_add(&A, 7, 40, 5);
+        CHECK(ci >= 0 && engine_clip_resize(&A, ci, 7));
+        int k = engine_clip_split(&A, ci, 43);
+        CHECK(k >= 0 && A.clips[k].off == 3 && A.clips[k].len == 4);
+    }
+    CHECK(engine_clip_add_audio(&A, 3, 4, 6, 3) >= 0 && engine_clip_at(&A, 3, 6) >= 0 && engine_clip_at(&A, 3, 7) < 0);
+    static uint8_t buf[PROJECT_MAX_SIZE];
+    uint32_t n = project_serialize(&A, buf, sizeof(buf));
+    printf("  v3 project file: %u bytes\n", n);
+    CHECK(n > 1000);
+    CHECK(project_deserialize(&B, buf, n) == PRJ_OK);
+    CHECK(B.bpm == 152 && B.swing == 30 && B.songMode == 1 && B.curPat == 3 && B.numChannels == 11);
+    CHECK(memcmp(B.ch, A.ch, sizeof(A.ch)) == 0);
+    CHECK(memcmp(B.pat, A.pat, sizeof(A.pat)) == 0);
+    CHECK(B.noteCount == A.noteCount && memcmp(B.notes, A.notes, sizeof(Note) * A.noteCount) == 0);
+    CHECK(engine_clip_at(&B, 6, 31) >= 0 && engine_song_bars(&B) == engine_song_bars(&A));
+    CHECK(B.mix[3].vol == 55 && B.mix[3].mute == 1);
+    CHECK(B.notesIn[0][0] == 1);
+    CHECK(B.ch[6].srcBpm == 93);
+    CHECK(engine_guess_bpm("dark keys 140.wav", 6857, 120) == 140 && engine_guess_bpm("pad_44k.wav", 6857, 140) == 140);
+    CHECK(B.ch[7].type == CH_SYNTH && B.ch[7].prm[SP_CUT] == 33 && B.ch[8].type == CH_ROMPLER && B.ch[8].preset == 6);
+    CHECK(!strcmp(B.name, "Night Drive") && B.loopStart == 2 && B.loopEnd == 6 && B.playFrom == 3);
+    CHECK(B.ch[9].type == CH_SLICER && B.ch[9].nSlices == 3 && B.ch[9].slice[2] == 99999 && B.ch[10].type == CH_DRAW);
+    {
+        int k = engine_clip_at(&B, 7, 45);
+        CHECK(k >= 0 && B.clips[k].off == 3 && B.clips[k].len == 4 && B.clips[k].bar == 43);
+    }
+    CHECK(memcmp(B.clips, A.clips, sizeof(A.clips)) == 0);
+    CHECK(B.mix[2].eq[0] == -7 && B.mix[2].eq[2] == 5 && B.mix[2].rev == 44 && B.revSize == 81 && B.revDamp == 12 && B.plMute == 0x22);
+    {
+        int ci = engine_clip_at(&B, 3, 5);
+        CHECK(ci >= 0 && (B.clips[ci].flags & CLIP_AUDIO) && B.clips[ci].len == 3 && B.clips[ci].pat == 6);
+    }
+
+    remove("/tmp/beat.dsfl");
+    remove("/tmp/beat.dsfl.bak");
+    CHECK(project_save(&A, "/tmp/beat.dsfl") == PRJ_OK);
+    CHECK(project_load(&B, "/tmp/beat.dsfl") == PRJ_OK && B.bpm == 152);
+    A.bpm = 99;
+    CHECK(project_save(&A, "/tmp/beat.dsfl") == PRJ_OK);
+    FILE *f = fopen("/tmp/beat.dsfl", "r+b");
+    fseek(f, 300, SEEK_SET);
+    fputc(0x55, f);
+    fclose(f);
+    CHECK(project_load(&B, "/tmp/beat.dsfl") == PRJ_LOADED_BACKUP && B.bpm == 152);
+    f = fopen("/tmp/beat.dsfl.tmp", "wb");
+    fwrite("DSFL", 1, 4, f);
+    fclose(f);
+    CHECK(project_load(&B, "/tmp/beat.dsfl") == PRJ_LOADED_BACKUP);
+    engine_default_project(&A);
+    B = A;
+    remove("/tmp/beat.dsfl");
+    remove("/tmp/beat.dsfl.bak");
+    CHECK(project_load(&A, "/tmp/beat.dsfl") == PRJ_ERR_OPEN);
+    CHECK(memcmp(&A, &B, sizeof(A)) == 0);
+
+    uint8_t v2[64];
+    memset(v2, 0, sizeof(v2));
+    memcpy(v2, "DSFL", 4);
+    v2[4] = 2;
+    uint32_t crc = project_crc32(v2, 60);
+    for (int i = 0; i < 4; i++) v2[60 + i] = (uint8_t)(crc >> (8 * i));
+    CHECK(project_deserialize(&B, v2, sizeof(v2)) == PRJ_ERR_CORRUPT);
+
+    for (int it = 0; it < 400; it++) {
+        engine_default_project(&A);
+        uint32_t m = project_serialize(&A, buf, sizeof(buf));
+        for (int k = 0; k < 6; k++) buf[rand() % m] = (uint8_t)rand();
+        uint32_t crc2 = project_crc32(buf, m - 4);
+        for (int i = 0; i < 4; i++) buf[m - 4 + i] = (uint8_t)(crc2 >> (8 * i));
+        project_deserialize(&B, buf, m);
+    }
+}
+
+static void test_arrange(void)
+{
+    engine_default_project(&P);
+    memset(P.clips, 0, sizeof(P.clips));
+    for (int pt = 0; pt < DSFL_PATTERNS; pt++)
+        for (int c = 0; c < DSFL_CHANNELS; c++) engine_clear_channel(&P, pt, c);
+    P.songMode = 1;
+    P.pat[2].lenSteps = 16;
+    P.pat[2].steps[0][0].on = 1;
+    P.pat[3].lenSteps = 32;
+    P.pat[3].steps[1][16].on = 1;
+    int a = engine_clip_add(&P, 0, 0, 2);
+    CHECK(a >= 0 && engine_clip_bars(&P, &P.clips[a]) == 1 && engine_clip_resize(&P, a, 3));
+    CHECK(engine_clip_bars(&P, &P.clips[a]) == 3 && engine_song_bars(&P) == 3);
+    int b = engine_clip_add(&P, 1, 0, 3);
+    CHECK(engine_clip_split(&P, b, 1) >= 0);
+    CHECK(engine_clip_resize(&P, b, 2) == 0);
+    Transport t;
+    memset(&t, 0, sizeof(t));
+    transport_start(&t);
+    static Rec r;
+    memset(&r, 0, sizeof(r));
+    run_ticks(&t, &r, 3 * 384);
+    CHECK(r.count[0] == 3);
+    CHECK(r.count[1] == 1);
+    for (int i = 0; i < r.n; i++)
+        if (r.log[i][0] == 1) CHECK(r.log[i][1] == 384);
+
+    Clip proto = P.clips[a];
+    int m = engine_clip_place(&P, &proto, 3, 10, a);
+    CHECK(m >= 0 && P.clips[m].len == 3 && engine_clip_at(&P, 3, 12) == m && engine_clip_at(&P, 0, 0) < 0);
+
+    engine_default_project(&P);
+    memset(P.clips, 0, sizeof(P.clips));
+    P.songMode = 1;
+    for (int i = 0; i < 8; i++) engine_clip_add(&P, 0, i, 0);
+    P.loopStart = 2;
+    P.loopEnd = 4;
+    memset(&t, 0, sizeof(t));
+    transport_start(&t);
+    memset(&r, 0, sizeof(r));
+    run_ticks(&t, &r, 4 * 384);
+    {
+        int kb = 0;
+        for (int s = 0; s < P.pat[0].lenSteps; s++) kb += P.pat[0].steps[0][s].on != 0;
+        int pb = P.pat[0].lenSteps / 16;
+        printf("  loop: bar %d, kicks %d (per pattern %d, %d bars)\n", t.bar, r.count[0], kb, pb);
+        CHECK(t.bar >= 2 && t.bar < 4 && pb == 2 && r.count[0] == 2 * kb);
+    }
+    memset(&t, 0, sizeof(t));
+    transport_start(&t);
+    t.countIn = DSFL_TICKS_PER_BAR;
+    memset(&r, 0, sizeof(r));
+    run_ticks(&t, &r, 384);
+    CHECK(r.n == 0 && t.countIn == 0);
+    run_ticks(&t, &r, 1);
+    CHECK(r.count[0] == 1);
+
+    engine_default_project(&P);
+    memset(P.clips, 0, sizeof(P.clips));
+    Note n = { 0, 48, 64, 100, 3, 0, 0, { 0, 0, 0 } };
+    engine_note_add(&P, &n);
+    engine_clip_add_audio(&P, 2, 0, 4, 1);
+    P.pat[0].steps[4][5].on = 1;
+    int nc = P.numChannels;
+    CHECK(engine_channel_delete(&P, 1));
+    CHECK(P.numChannels == nc - 1 && P.notes[0].ch == 2 && P.pat[0].steps[3][5].on == 1 && !strcmp(P.ch[2].name, "Snare"));
+    CHECK(P.clips[engine_clip_at(&P, 2, 0)].pat == 3);
+    int d = engine_channel_dup(&P, 2);
+    CHECK(d == 3 && P.numChannels == nc && P.noteCount == 2 && P.pat[0].steps[4][5].on == 1 && P.notesIn[0][3] == 1);
+    CHECK(P.clips[engine_clip_at(&P, 2, 0)].pat == 4);
+}
+
+static void test_chop(void)
+{
+    enum { N = 32000 };
+    static int16_t d[N];
+    memset(d, 0, sizeof(d));
+    const int hits[4] = { 0, 8000, 15000, 24000 };
+    for (int h = 0; h < 4; h++)
+        for (int i = 0; i < 2500; i++) d[hits[h] + i] = (int16_t)((i & 8 ? 20000 : -20000) * (2500 - i) / 2500);
+    uint32_t out[16];
+    int n = chop_detect(d, N, 32000, 16, out);
+    CHECK(n == 4);
+    for (int h = 1; h < 4 && h < n; h++) CHECK((int)out[h] > hits[h] - 300 && (int)out[h] <= hits[h] + 10);
+    CHECK(chop_even(N, 8, out) == 8 && out[1] == 4000 && out[7] == 28000);
+}
+
+#include "../tools/sounds/libout.h"
+static void test_adpcm(void)
+{
+    enum { N = 20000 };
+    static int16_t src[N];
+    for (int i = 0; i < N; i++) src[i] = (int16_t)(12000 * sin(i * 0.031) + 6000 * sin(i * 0.37) * exp(-i / 9000.0));
+    lib_write_adpcm("/tmp/adpcm.wav", src, N, 32768);
+    WavSample w;
+    CHECK(wav_load("/tmp/adpcm.wav", 1 << 20, &w) == WAV_OK);
+    CHECK(w.frames == N && w.rate == 32768);
+    double e = 0, s = 0;
+    for (int i = 0; i < N && i < (int)w.frames; i++) {
+        double d = w.data[i] - src[i];
+        e += d * d;
+        s += (double)src[i] * src[i];
+    }
+    double snr = 10 * log10(s / (e + 1));
+    printf("  ADPCM round trip: %.1f dB SNR\n", snr);
+    CHECK(snr > 30);
+    free(w.data);
+    uint32_t pb = 0, pr = 0;
+    CHECK(wav_probe("/tmp/adpcm.wav", &pb, &pr) == WAV_OK && pr == 32768 && pb >= N * 2);
+}
+
+static void test_old_songs(void)
+{
+    static const char *files[2] = { "fixtures/main_before_audit.dsfl", "fixtures/before_drive_sidechain.dsfl" };
+    for (int f = 0; f < 2; f++) {
+        static Project p;
+        ProjectResult r = project_load(&p, files[f]);
+        printf("old song %s: %s\n", files[f], r == PRJ_OK ? "opens" : project_error_str(r));
+        CHECK(r == PRJ_OK);
+        if (r != PRJ_OK) continue;
+        CHECK(!strcmp(p.name, "Fixture") && p.bpm == 143 && p.swing == 21 && p.numChannels == 4);
+        CHECK(!strcmp(p.ch[0].name, "Kick") && !strcmp(p.ch[0].samplePath, "kits/03 Trap/01 Kick - Phantom Truck Kick.wav"));
+        CHECK(!strcmp(p.ch[1].name, "808") && p.ch[1].pitch == -5 && p.ch[1].vol == 111 && p.ch[1].pan == -20);
+        CHECK(p.ch[2].type == CH_ROMPLER && !strcmp(p.ch[2].samplePath, "General MIDI/005 Electric Piano 1"));
+        CHECK(p.ch[3].type == CH_SYNTH && p.ch[3].preset == 3);
+        CHECK(p.pat[0].steps[0][0].on == 1 && p.pat[0].steps[0][12].on == 1 && p.pat[0].steps[0][14].on == 3 && !p.pat[0].steps[0][1].on);
+        CHECK(p.noteCount == 6 && p.notes[5].key == 65 && p.notes[5].start == 240 && p.notes[5].ch == 2);
+        CHECK(p.pat[1].lenSteps == 32);
+        int clips = 0;
+        for (int i = 0; i < DSFL_MAX_CLIPS; i++) clips += p.clips[i].used;
+        CHECK(clips == 5);
+        CHECK(p.mix[1].vol == 90 && p.mix[1].rev == 33);
+        for (int c = 0; c < 4; c++) CHECK(p.ch[c].drive == 0 && p.ch[c].fine == 0);
+        CHECK(p.mix[1].duckSrc == 0);
+    }
+}
+
+/* ---- the Live grid ---- */
+typedef struct {
+    int hits[DSFL_CHANNELS], audio[DSFL_CHANNELS], stops[DSFL_CHANNELS];
+    int firstHit[DSFL_CHANNELS], lane;
+    uint32_t now;
+} LiveRec;
+static void lv_hit(void *u, int ch, int vel, int semis)
+{
+    LiveRec *r = u;
+    (void)vel;
+    (void)semis;
+    if (!r->hits[ch]) r->firstHit[ch] = (int)r->now;
+    r->hits[ch]++;
+}
+static void lv_note(void *u, int ch, int vel, int semis, uint32_t off)
+{
+    (void)u;
+    (void)ch;
+    (void)vel;
+    (void)semis;
+    (void)off;
+}
+static void lv_slide(void *u, int ch, int semis, uint32_t ticks, uint32_t off)
+{
+    (void)u;
+    (void)ch;
+    (void)semis;
+    (void)ticks;
+    (void)off;
+}
+static void lv_audio(void *u, int ch, uint32_t off)
+{
+    LiveRec *r = u;
+    (void)off;
+    r->audio[ch]++;
+}
+static void lv_stop(void *u, int ch) { ((LiveRec *)u)->stops[ch]++; }
+static void lv_lane(void *u, int track) { ((LiveRec *)u)->lane = track; }
+
+static void live_run(Transport *t, Project *p, LiveRec *r, int ticks)
+{
+    SeqOut so = { lv_hit, lv_note, lv_slide, r, lv_audio, NULL, lv_stop };
+#ifdef DSFL_PSP
+    so.lane = lv_lane;
+#else
+    (void)lv_lane;
+#endif
+    for (int i = 0; i < ticks; i++) {
+        r->now = t->abs;
+        transport_tick(t, p, &so);
+    }
+}
+
+static void test_live(void)
+{
+    static Project p;
+    static Transport t;
+    static LiveRec r;
+    engine_default_project(&p);
+    /* pattern 0 hits channel 0 on every step; pattern 1 hits channel 1 on step 0 only */
+    p.pat[0].lenSteps = 16;
+    p.pat[1].lenSteps = 16;
+    for (int s = 0; s < 16; s++) {
+        p.pat[0].steps[0][s].on = 1;
+        p.pat[0].steps[0][s].vel = 100;
+    }
+    p.pat[1].steps[1][0].on = 1;
+    p.pat[1].steps[1][0].vel = 100;
+    engine_rebuild_cache(&p);
+    p.live[0][0] = (LiveSlot){ LS_PATTERN, 0, 0, 0, 0, 0, { 0, 0 } };
+    p.live[1][0] = (LiveSlot){ LS_PATTERN, 1, 0, 0, 0, 0, { 0, 0 } };
+    p.live[1][1] = (LiveSlot){ LS_PATTERN, 0, 0, 0, 0, 0, { 0, 0 } };
+    p.live[2][0] = (LiveSlot){ LS_AUDIO, 3, LQ_BEAT, 0, 0, 2, { 0, 0 } };
+
+    /* a launch waits for the next bar */
+    memset(&t, 0, sizeof(t));
+    memset(&r, 0, sizeof(r));
+    transport_start(&t);
+    t.liveMode = 1;
+    live_run(&t, &p, &r, 100);
+    CHECK(r.hits[0] == 0);
+    engine_live_launch(&t, &p, 0, 0);
+    CHECK(t.live[0].next == 0);
+    live_run(&t, &p, &r, 400 - 100);
+    CHECK(t.live[0].cur == 0);
+    CHECK(r.firstHit[0] == DSFL_TICKS_PER_BAR);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR * 2);
+    CHECK(r.hits[0] > 30 && r.hits[0] <= 48);
+
+    /* stopping waits for the bar too, and then everything is quiet */
+    engine_live_stop(&t, 0);
+    live_run(&t, &p, &r, 5);
+    CHECK(t.live[0].cur == 0);
+    int before = r.hits[0];
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR);
+    CHECK(t.live[0].cur == -1);
+    int after = r.hits[0];
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR);
+    CHECK(r.hits[0] == after && after >= before);
+
+    /* a scene starts every column that has something in it; empty ones stop */
+    memset(&r, 0, sizeof(r));
+    engine_live_launch(&t, &p, 0, 0);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR);
+    CHECK(t.live[0].cur == 0);
+    engine_live_scene(&t, &p, 0);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR);
+    CHECK(t.live[1].cur == 0 && t.live[2].cur == 0);
+    CHECK(r.audio[3] >= 1);
+    CHECK(r.hits[1] >= 1);
+
+    /* an audio slot of two bars starts again every two bars, and lets the old one go */
+    int a0 = r.audio[3], s0 = r.stops[3];
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR * 4);
+    CHECK(r.audio[3] - a0 >= 2 && r.stops[3] - s0 >= 2);
+
+    /* two repeats, then the follow action: down to the next slot in the column */
+    p.live[1][0].loops = 2;
+    p.live[1][0].follow = LF_NEXT;
+    engine_live_launch(&t, &p, 1, 0);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR * 2);
+    CHECK(t.live[1].cur == 0);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR * 2);
+    CHECK(t.live[1].cur == 1);
+
+    /* one pass then stop */
+    p.live[1][1].loops = 1;
+    p.live[1][1].follow = LF_STOP;
+    engine_live_launch(&t, &p, 1, 1);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR * 3);
+    CHECK(t.live[1].cur == -1);
+
+    /* the sound of a deleted channel takes its slot with it; later ones move down */
+    p.live[2][0].ref = 3;
+    p.live[3][0] = (LiveSlot){ LS_AUDIO, 4, 0, 0, 0, 1, { 0, 0 } };
+    engine_live_remove_channel(&p, 3);
+    CHECK(p.live[2][0].kind == LS_EMPTY);
+    CHECK(p.live[3][0].ref == 3);
+
+    /* stopping the transport clears the columns */
+    engine_live_launch(&t, &p, 0, 0);
+    transport_stop(&t);
+    CHECK(engine_live_active(&t) == 0);
+
+    /* the grid is kept in a saved song */
+    {
+        static Project q, back;
+        static uint8_t buf[PROJECT_MAX_SIZE];
+        engine_default_project(&q);
+        q.liveQuant = LQ_2BAR;
+        q.live[2][3] = (LiveSlot){ LS_PATTERN, 6, LQ_BEAT, 3, LF_NEXT, 0, { 0, 0 } };
+        q.live[5][7] = (LiveSlot){ LS_AUDIO, 9, 0, 0, 0, 4, { 0, 0 } };
+        uint32_t n = project_serialize(&q, buf, sizeof(buf));
+        CHECK(n > 0);
+        CHECK(project_deserialize(&back, buf, n) == PRJ_OK);
+        CHECK(back.liveQuant == LQ_2BAR);
+        CHECK(back.live[2][3].kind == LS_PATTERN && back.live[2][3].ref == 6 && back.live[2][3].loops == 3 &&
+                back.live[2][3].follow == LF_NEXT);
+        CHECK(back.live[5][7].kind == LS_AUDIO && back.live[5][7].ref == 9 && back.live[5][7].bars == 4);
+        CHECK(back.live[0][0].kind == LS_EMPTY);
+        CHECK((back.patKeep >> 6) & 1);
+    }
+
+    /* the other modes are not touched when live is off */
+    memset(&t, 0, sizeof(t));
+    memset(&r, 0, sizeof(r));
+    p.songMode = 0;
+    transport_start(&t);
+    live_run(&t, &p, &r, DSFL_TICKS_PER_BAR);
+    CHECK(r.hits[0] == 16);
+}
+
+int main(void)
+{
+    printf("live\n");
+    test_live();
+    printf("sequencer\n");
+    test_sequencer();
+    printf("timing\n");
+    test_timing();
+    printf("wav\n");
+    test_wav();
+    printf("synth\n");
+    test_synth();
+    printf("project\n");
+    test_project();
+    printf("arrange\n");
+    test_arrange();
+    printf("chop\n");
+    test_chop();
+    printf("adpcm\n");
+    test_adpcm();
+    test_old_songs();
+    printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
+    return fails != 0;
+}

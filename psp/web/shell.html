@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PSP-FL, prova</title>
+<meta name="claude:search" content="Prova nel browser di PSP-FL, un beat maker per console portatili, con schermo e comandi in stile PSP. Si suona e si programma ritmi con tastiera, mouse o tocco. Look scuro da sequencer.">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#101214;color:#e8eaec;font:14px/1.45 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:8px;user-select:none;-webkit-user-select:none}
+#screen{position:relative;width:100%;max-width:960px;aspect-ratio:480/272;background:#000}
+canvas{width:100%;height:100%;image-rendering:pixelated;display:block;touch-action:none;cursor:none}
+#go{position:absolute;inset:0;margin:auto;width:max-content;height:max-content;font:600 18px system-ui,sans-serif;padding:14px 26px;border:0;border-radius:8px;background:#f09030;color:#111;cursor:pointer}
+#pad{width:100%;max-width:960px;display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:center;margin-top:10px;touch-action:none}
+.g{display:grid;grid-template-columns:repeat(3,48px);grid-auto-rows:44px;gap:4px}
+button.k{font:600 15px system-ui,sans-serif;background:#2a2f34;color:#fff;border:1px solid #454c53;border-radius:8px;touch-action:none}
+button.k.on{background:#f09030;color:#111}
+.mid{display:grid;grid-template-columns:repeat(2,80px);gap:6px;grid-auto-rows:38px}
+#nub{width:104px;height:104px;border-radius:50%;background:#1d2125;border:1px solid #454c53;position:relative;touch-action:none}
+#nub i{position:absolute;left:30px;top:30px;width:42px;height:42px;border-radius:50%;background:#59626b}
+p{max-width:960px;margin:10px 0 0;color:#aab1b8}
+b{color:#e8eaec}
+</style>
+</head>
+<body>
+<div id="screen"><canvas id="c" width="480" height="272" aria-label="Schermo PSP"></canvas><button id="go" disabled>Carico...</button></div>
+<div id="pad">
+  <div class="g">
+    <button class="k" data-b="100">L</button><button class="k" data-b="10">▲</button><span></span>
+    <button class="k" data-b="80">◀</button><span></span><button class="k" data-b="20">▶</button>
+    <span></span><button class="k" data-b="40">▼</button><span></span>
+  </div>
+  <div id="nub" aria-label="Levetta analogica"><i></i></div>
+  <div class="mid">
+    <button class="k" data-b="1">SELECT</button><button class="k" data-b="8">START</button>
+  </div>
+  <div class="g">
+    <span></span><button class="k" data-b="1000">△</button><button class="k" data-b="200">R</button>
+    <button class="k" data-b="8000">□</button><span></span><button class="k" data-b="2000">○</button>
+    <span></span><button class="k" data-b="4000">✕</button><span></span>
+  </div>
+</div>
+<p>Voce (+ Add &gt; Voce nel rack, REC nella playlist): <label><input type="checkbox" id="micDemo" checked> voce di prova (senza microfono)</label> · oppure un tuo audio: <input type="file" id="micFile" accept="audio/*"><br><span id="micMsg">Sulla PSP-3000 si usa il microfono integrato.</span></p>
+<p><button class="k" id="diag" style="width:auto;padding:0 14px">Copia diagnosi</button> <span id="diagMsg">Se un synth non suona: premi START, aspetta 5 secondi, premi questo tasto e incolla il testo in chat.</span></p>
+<textarea id="diagText" rows="8" readonly style="display:none;width:100%;box-sizing:border-box;font:12px monospace"></textarea>
+<p><b>Mouse o dito:</b> clicca direttamente sullo schermo. <b>Come sulla PSP:</b> la levetta muove il puntatore, ✕ tocca. Anche la croce direzionale muove il puntatore. Il tasto ⇄ dopo la cartella unisce o separa i due schermi. START suona e ferma.</p>
+<p><b>Tastiera:</b> frecce = croce · I J K L = levetta · X = ✕ · C = ○ · Z = □ · V = △ · Q / W = L / R · Invio = START · Shift = SELECT.</p>
+<p>Prova nel browser: i salvataggi si perdono ricaricando la pagina. Velocità e audio sulla console vera possono essere diversi. PSP-FL è un port di DS-FL di y2krazy (GPL-3.0).</p>
+<script>
+const PSP={mx:0,my:0,mdown:false,mtap:false,mnew:false,
+  mouseNew(){const n=this.mnew||this.mdown||this.mtap;this.mnew=false;return n?1:0},
+  mouseDown(){const d=this.mdown||this.mtap;this.mtap=false;return d?1:0},
+  ax:128,ay:128,keys:new Set(),touch:new Map(),tapped:new Set(),ac:null,t:0,
+  read(){let m=0;for(const b of this.keys)m|=b;for(const b of this.touch.values())m|=b;for(const b of this.tapped)m|=b;this.tapped.clear();return m},
+  show(p){const s=HEAPU16.subarray(p>>1,(p>>1)+480*272),d=this.img.data;
+    for(let i=0,j=0;i<s.length;i++,j+=4){const c=s[i];d[j]=(c&31)*255/31;d[j+1]=(c>>5&31)*255/31;d[j+2]=(c>>10&31)*255/31;d[j+3]=255}
+    this.ctx.putImageData(this.img,0,0)},
+  audioNeeds(){const a=this.ac;if(!a||a.state!=='running')return 0;if(this.t<a.currentTime)this.t=a.currentTime+.02;return this.t<a.currentTime+.09?1:0},
+  micOn:false,micQ:[],micStream:null,micFile:null,micAt:0,micNode:null,
+  micSay(t){document.getElementById('micMsg').textContent=t},
+  micStart(){this.micQ=[];this.micAt=0;this.micT=performance.now();
+    if(this.micFile){this.micFile_=this.micFile;this.micOn=true;return 0}
+    if(document.getElementById('micDemo').checked){this.micFile_=this.demo||(this.demo=this.makeDemo());this.micOn=true;
+      this.micSay('Sto "cantando" con la voce di prova. Per usare la tua, togli la spunta.');return 0}
+    this.micFile_=null;
+    if(this.micStream){this.micOn=true;return 0}
+    const fail=()=>this.micSay('Il browser non da il microfono qui. Carica un audio con la tua voce e ripremi REGISTRA.');
+    try{navigator.mediaDevices.getUserMedia({audio:true}).then(st=>{this.micStream=st;const a=this.ac,src=a.createMediaStreamSource(st),node=a.createScriptProcessor(2048,1,1);
+      node.onaudioprocess=e=>{if(!this.micOn)return;const d=e.inputBuffer.getChannelData(0),step=a.sampleRate/22050;for(let i=0;i<d.length;i+=step)this.micQ.push(d[Math.floor(i)])};
+      src.connect(node);node.connect(a.destination);this.micNode=node;this.micSay('Microfono pronto: ripremi REGISTRA.')},fail)}catch(e){fail()}
+    return -1},
+  micRead(p,max){const h=p>>1;let n=0;
+    const f=this.micFile_;
+    if(f){const want=Math.floor((performance.now()-this.micT)*22.05)-this.micAt,loop=f===this.demo;
+      for(;n<Math.min(want,max)&&(loop||this.micAt<f.length);n++)HEAP16[h+n]=Math.max(-32768,Math.min(32767,f[this.micAt++%f.length]*32767))}
+    else{const q=this.micQ.splice(0,max);for(;n<q.length;n++)HEAP16[h+n]=Math.max(-32768,Math.min(32767,q[n]*32767))}
+    return n},
+  // a sung line, deliberately a bit off key and wobbly, so the autotune has something to fix
+  makeDemo(){const R=22050,notes=[[60,.4],[64,-.45],[67,.35],[64,-.3],[69,.45],[67,-.4],[62,.4],[60,-.35]],len=Math.floor(R*.6),out=new Float32Array(len*notes.length);
+    let ph=0,prev=notes[0][0];
+    notes.forEach(([m,off],k)=>{const target=m-3+off;for(let i=0;i<len;i++){const t=i/R,glide=Math.min(1,t/.09),midi=prev+(target-prev)*glide+.3*Math.sin(2*Math.PI*5.5*t)*Math.min(1,t/.2),f=440*Math.pow(2,(midi-69)/12);
+      ph+=f/R;let v=0;for(let h=1;h*f<4000;h++){const q=h*f;v+=(Math.exp(-(((q-700)/220)**2))+.55*Math.exp(-(((q-1200)/250)**2))+.25/h)*Math.sin(2*Math.PI*h*ph)}
+      const env=Math.min(1,t/.04)*Math.min(1,(len-i)/(R*.08));out[k*len+i]=v*env*.22}prev=target});
+    return out},
+  async micLoad(file){try{const ac=this.ac||new AudioContext(),b=await ac.decodeAudioData(await file.arrayBuffer()),d=b.getChannelData(0),step=b.sampleRate/22050,
+      out=new Float32Array(Math.min(Math.floor(d.length/step),22050*15));for(let i=0;i<out.length;i++)out[i]=d[Math.floor(i*step)];
+      this.micFile=out;this.micSay('Audio caricato: ora premi REGISTRA e lo "canta" al posto del microfono.')}catch(e){this.micSay('Non riesco a leggere questo audio.')}},
+  peak:0,
+  audioPush(p,n){const a=this.ac,b=a.createBuffer(2,n,44100),l=b.getChannelData(0),r=b.getChannelData(1),h=p>>1;
+    for(let i=0;i<n*2;i++){const v=Math.abs(HEAP16[h+i]);if(v>this.peak)this.peak=v}
+    for(let i=0;i<n;i++){l[i]=HEAP16[h+2*i]/32768;r[i]=HEAP16[h+2*i+1]/32768}
+    const s=a.createBufferSource();s.buffer=b;s.connect(a.destination);s.start(this.t);this.t+=n/44100}};
+const canvas=document.getElementById('c');PSP.ctx=canvas.getContext('2d');PSP.img=PSP.ctx.createImageData(480,272);
+function at(e){const r=canvas.getBoundingClientRect();PSP.mx=Math.round((e.clientX-r.left)*480/r.width);PSP.my=Math.round((e.clientY-r.top)*272/r.height);PSP.mnew=true}
+canvas.onpointerdown=e=>{e.preventDefault();canvas.setPointerCapture(e.pointerId);at(e);PSP.mdown=PSP.mtap=true};
+canvas.onpointermove=at;
+canvas.onpointerup=canvas.onpointercancel=e=>{at(e);PSP.mdown=false};
+const go=document.getElementById('go');
+document.getElementById('micFile').onchange=e=>{if(e.target.files[0])PSP.micLoad(e.target.files[0])};
+var Module={canvas,print:()=>{},onRuntimeInitialized(){go.disabled=false;go.textContent='Tocca per avviare'}};
+let diagOn=false;
+setInterval(()=>{if(diagOn)Module.UTF8ToString(Module._web_diag())},100);
+document.getElementById('diag').onclick=()=>{if(!diagOn)return;const t=document.getElementById('diagText');
+  t.value=Module.UTF8ToString(Module._web_diag())+'\naudio='+(PSP.ac&&PSP.ac.state)+' '+(PSP.ac&&PSP.ac.sampleRate)+' picco='+PSP.peak+'\n'+navigator.userAgent;
+  t.style.display='block';t.focus();t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}
+  document.getElementById('diagMsg').textContent=ok?'Copiato: incollalo in chat.':'Copia il testo qui sotto e incollalo in chat.'};
+go.onclick=()=>{diagOn=true;try{PSP.ac=new(window.AudioContext||window.webkitAudioContext)();PSP.ac.resume()}catch(e){}go.remove();Module._web_boot()};
+addEventListener('pointerdown',()=>{if(PSP.ac&&PSP.ac.state!=='running')PSP.ac.resume()});
+const KEYS={ArrowUp:0x10,ArrowRight:0x20,ArrowDown:0x40,ArrowLeft:0x80,KeyX:0x4000,KeyC:0x2000,KeyZ:0x8000,KeyV:0x1000,KeyQ:0x100,KeyW:0x200,Enter:8,ShiftLeft:1,ShiftRight:1};
+const NUB={KeyI:[0,-1],KeyK:[0,1],KeyJ:[-1,0],KeyL:[1,0]},nk=new Set();
+function nubKeys(){let x=0,y=0;for(const k of nk){x+=NUB[k][0];y+=NUB[k][1]}PSP.ax=128+Math.sign(x)*105;PSP.ay=128+Math.sign(y)*105}
+function key(e,on){if(e.ctrlKey||e.metaKey)return;const c=e.code;
+  if(c in KEYS){e.preventDefault();if(on){PSP.keys.add(KEYS[c]);if(!e.repeat)PSP.tapped.add(KEYS[c])}else PSP.keys.delete(KEYS[c])}
+  else if(c in NUB){e.preventDefault();on?nk.add(c):nk.delete(c);nubKeys()}}
+addEventListener('keydown',e=>key(e,true));addEventListener('keyup',e=>key(e,false));
+addEventListener('blur',()=>{PSP.keys.clear();PSP.touch.clear();nk.clear();nubKeys()});
+for(const el of document.querySelectorAll('button.k')){const b=parseInt(el.dataset.b,16);
+  el.onpointerdown=e=>{e.preventDefault();el.setPointerCapture(e.pointerId);PSP.touch.set(e.pointerId,b);PSP.tapped.add(b);el.classList.add('on')};
+  el.onpointerup=el.onpointercancel=e=>{PSP.touch.delete(e.pointerId);el.classList.remove('on')}}
+const nub=document.getElementById('nub'),dot=nub.firstElementChild;let nubId=null;
+function nubMove(e){const r=nub.getBoundingClientRect();let x=(e.clientX-r.left)/r.width*2-1,y=(e.clientY-r.top)/r.height*2-1;const m=Math.hypot(x,y);if(m>1){x/=m;y/=m}
+  PSP.ax=Math.round(128+x*127);PSP.ay=Math.round(128+y*127);dot.style.transform=`translate(${x*30}px,${y*30}px)`}
+nub.onpointerdown=e=>{nubId=e.pointerId;nub.setPointerCapture(nubId);nubMove(e)};
+nub.onpointermove=e=>{if(e.pointerId===nubId)nubMove(e)};
+nub.onpointerup=nub.onpointercancel=()=>{nubId=null;PSP.ax=PSP.ay=128;dot.style.transform=''};
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

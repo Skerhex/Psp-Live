@@ -1,0 +1,41 @@
+DS-FL - how to install
+======================
+
+You need
+  - A DSi or DSi XL with TWiLight Menu++ on its SD card
+    (a DS / DS Lite with a flashcart works too, with less room for samples
+    and without the Syrum synth, which needs the DSi's memory).
+  - About 40 MB free on the SD card, plus room for your own sounds.
+
+Install
+  1. Unzip this download.
+  2. Copy the "dsfl" folder to the root of your SD card.
+     (The root is the top level of the card, next to the _nds folder.)
+  3. Put the card back, open TWiLight Menu++, go into the dsfl folder
+     and start DS-FL.
+
+  Won't start? In TWiLight Menu++ select DS-FL, press Y for its settings
+  and set "Run in" to "DSi mode".
+
+Drum kits
+  - Three Y2KRAZY kits are in dsfl/kits. In DS-FL open the browser,
+    tap Kits and pick one.
+  - They're free to use in your own beats. Just don't resell them or
+    reupload them as a kit.
+
+Your own sounds
+  - Put WAV files in dsfl/samples on the SD card.
+  - To keep them small: 16-bit, mono, 22-32 kHz, short one-shots and loops.
+    DS-FL also opens 8/24-bit and stereo WAVs, up to 48 kHz.
+  - MP3, M4A, MIDI and SoundFonts (.sf2) go in through the Wi-Fi page:
+    in DS-FL press L + SELECT, then File > Wi-Fi.
+
+Updating
+  Copy the new dsfl folder over the old one. Your songs, samples and
+  kits stay where they are.
+
+Help
+  Tap ? in the dock on any screen. File > New... has a 10-step tutorial.
+
+DS-FL is free software (GPL-3.0). Inspired by FL Studio.
+Not affiliated with or endorsed by Image-Line.
